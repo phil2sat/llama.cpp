@@ -3463,7 +3463,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == vk_device_architecture::AMD_GCN) {
                 const uint32_t subgroup_size_mmvq = device->subgroup_size;
                 const uint32_t wg_size_subgroup_mmvq = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_mmvq : subgroup_size_mmvq * 4;
-                constexpr uint32_t ptq1_0_rows = 4;
+                const uint32_t ptq1_0_rows = 4 * rm_kq_int;
                 ggml_vk_create_pipeline(
                     device,
                     device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_PTQ1_0][i],
