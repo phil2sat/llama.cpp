@@ -3459,6 +3459,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
+            // The PTQ1_0 software-DOT4 shader does not require VK_KHR_shader_integer_dot_product.
+            if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == vk_device_architecture::AMD_GCN) {
+                const uint32_t subgroup_size_mmvq = device->subgroup_size;
+                const uint32_t wg_size_subgroup_mmvq = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_mmvq : subgroup_size_mmvq * 4;
+                constexpr uint32_t ptq1_0_rows = 4;
+                ggml_vk_create_pipeline(
+                    device,
+                    device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_PTQ1_0][i],
+                    "mul_mat_vec_ptq1_0_q8_1_f32",
+                    arr_dmmv_ptq1_0_q8_1_f32_len[reduc],
+                    arr_dmmv_ptq1_0_q8_1_f32_data[reduc],
+                    "main",
+                    mul_mat_vec_num_bindings,
+                    sizeof(vk_mat_vec_push_constants),
+                    {ptq1_0_rows, 1, 1},
+                    {wg_size_subgroup_mmvq, ptq1_0_rows, i + 1, 3},
+                    1,
+                    true,
+                    use_subgroups,
+                    subgroup_size_mmvq);
+            }
         }
 
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_F32 ], "mul_mat_vec_id_f32_f32",        arr_dmmv_id_f32_f32_f32_len[reduc],     arr_dmmv_id_f32_f32_f32_data[reduc],     "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1, 1, 1}, {wg_size_subgroup, 1}, 1, false, use_subgroups, force_subgroup_size);
@@ -6295,6 +6316,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     if (b_type == GGML_TYPE_Q8_1) {
         switch (a_type) {
+            case GGML_TYPE_PTQ1_0:
             case GGML_TYPE_Q2_0:
             case GGML_TYPE_Q4_0:
             case GGML_TYPE_Q4_1:
@@ -7642,7 +7664,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : src1->type;
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    const bool ptq1_0_software_mmvq = src0->type == GGML_TYPE_PTQ1_0 &&
+        ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+        ctx->device->architecture == vk_device_architecture::AMD_GCN &&
+        !ctx->device->integer_dot_signed;
+    bool quantize_y = (ctx->device->integer_dot_signed || ptq1_0_software_mmvq) &&
+        src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig &&
+        (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
+        ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;

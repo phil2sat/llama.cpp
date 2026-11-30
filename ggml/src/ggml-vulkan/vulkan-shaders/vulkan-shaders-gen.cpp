@@ -849,6 +849,15 @@ void process_shaders() {
         }
 #endif
 
+        // PTQ1_0 software-MMVQ fallback for GPUs without accelerated DP4A (AMD GCN/Vega).
+        if (tname == "ptq1_0") {
+            const std::string mmvq_shader = "mul_mat_vecq_ptq1_0.comp";
+            const auto mmvq_dict = merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}});
+            string_to_spv("mul_mat_vec_ptq1_0_q8_1_f32", mmvq_shader, mmvq_dict);
+            string_to_spv("mul_mat_vec_ptq1_0_q8_1_f32_subgroup", mmvq_shader, merge_maps(mmvq_dict, {{"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_ptq1_0_q8_1_f32_subgroup_no_shmem", mmvq_shader, merge_maps(mmvq_dict, {{"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
@@ -1389,6 +1398,14 @@ void write_output_files() {
         }
     }
 #endif
+
+    // The PTQ1_0 software-MMVQ shader is generated independently of optional Vulkan DP4A compiler support.
+    hdr << "extern const void * arr_dmmv_ptq1_0_q8_1_f32_data[3];\n";
+    hdr << "extern const uint64_t arr_dmmv_ptq1_0_q8_1_f32_len[3];\n";
+    if (basename(input_filepath) == "mul_mat_vecq_ptq1_0.comp") {
+        src << "const void * arr_dmmv_ptq1_0_q8_1_f32_data[3] = {mul_mat_vec_ptq1_0_q8_1_f32_data, mul_mat_vec_ptq1_0_q8_1_f32_subgroup_data, mul_mat_vec_ptq1_0_q8_1_f32_subgroup_no_shmem_data};\n";
+        src << "const uint64_t arr_dmmv_ptq1_0_q8_1_f32_len[3] = {mul_mat_vec_ptq1_0_q8_1_f32_len, mul_mat_vec_ptq1_0_q8_1_f32_subgroup_len, mul_mat_vec_ptq1_0_q8_1_f32_subgroup_no_shmem_len};\n";
+    }
 
     if (input_filepath == "") {
         write_file_if_changed(target_hpp, hdr.str());
