@@ -550,7 +550,7 @@ if __name__ == '__main__':
                 # Build a block-diagonal B matrix for the packed [Q | K | V | G]
                 # output. The G projection has no adapter and therefore remains zero.
                 b_rows: list[Tensor] = []
-                for row_index, (factor_a, factor_b) in enumerate(eager_factors):
+                for row_index, (_, factor_b) in enumerate(eager_factors):
                     row_blocks: list[Tensor] = []
                     for column_index, column_rank in enumerate(ranks):
                         if row_index == column_index:
