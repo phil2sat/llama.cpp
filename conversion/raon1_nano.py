@@ -123,7 +123,10 @@ class Raon1NanoModel(Raon1Model):
         f = {k: v.float() for k, v in parts.items()}
         fn = torch.cat([f["phi_pre"] * f["alpha_pre"], f["phi_post"] * f["alpha_post"], f["res.phi_z"] * f["res.alpha_z"]])
         base = torch.cat([f["b_pre"], f["b_post"], f["res.b_z"]])
-        gamma = torch.sigmoid(f["res.eta"].reshape(()).double())
+        # Materialize this scalar before combining it with the CPU-side chart constants.
+        # Keeping eta lazy creates a meta scalar, which cannot be multiplied with the eager kron tensor.
+        eta = LazyTorchTensor.to_eager(f["res.eta"])
+        gamma = torch.sigmoid(eta.reshape(()).double())
         q = torch.tensor([[(1. if i <= j else -(j + 1.) if i == j + 1 else 0.) / ((j + 1) * (j + 2)) ** .5
                            for j in range(nm)] for i in range(n)], dtype=torch.float64)
         # e[p + n*i] = sum_{a,c} Q[p,a] Q[i,c] z[a*nm + c], z = mixes[2n:], the layout of the raon1 graph
