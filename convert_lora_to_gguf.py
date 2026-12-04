@@ -267,68 +267,66 @@ class LoraTorchTensor:
             assert isinstance(args[0], Sequence)
             dim = kwargs.get("dim", 0)
             assert dim == 0
-            if len(args[0][0].shape) > 2:
+            factors = args[0]
+            if len(factors[0].shape) > 2:
                 return LoraTorchTensor(
-                    torch.cat([a._lora_A for a in args[0]], dim),
-                    torch.cat([b._lora_B for b in args[0]], dim),
+                    torch.cat([a._lora_A for a in factors], dim),
+                    torch.cat([b._lora_B for b in factors], dim),
                 )
-            elif all(torch.equal(args[0][0]._lora_A, t._lora_A) for t in args[0][1:]):
+
+            # Materialize 2D adapter factors before comparing or fusing them.
+            # Safetensors-backed tensors are meta tensors in lazy mode.
+            eager_factors = [
+                (
+                    LazyTorchTensor.to_eager(factor._lora_A).to(dtype=torch.float32),
+                    LazyTorchTensor.to_eager(factor._lora_B).to(dtype=torch.float32),
+                )
+                for factor in factors
+            ]
+            first_a = eager_factors[0][0]
+            if all(torch.equal(first_a, factor_a) for factor_a, _ in eager_factors[1:]):
                 return LoraTorchTensor(
-                    args[0][0]._lora_A,
-                    torch.cat([b._lora_B for b in args[0]], dim),
+                    first_a,
+                    torch.cat([factor_b for _, factor_b in eager_factors], dim),
                 )
-            elif len(args[0][0].shape) == 2:
-                # Concatenating output rows from independent linear layers requires
-                # concatenating their ranks and placing the B factors block-diagonally.
-                # llama.cpp applies one alpha / total_rank scale to the fused tensor,
-                # so compensate each block to preserve its original alpha / rank scale.
-                factors = args[0]
-                input_sizes = {factor._lora_A.shape[-1] for factor in factors}
-                if len(input_sizes) != 1:
-                    raise ValueError("Cannot fuse LoRA projections with different input sizes")
 
-                ranks = [factor._lora_A.shape[-2] for factor in factors]
-                if any(rank <= 0 for rank in ranks):
-                    raise ValueError("Cannot fuse LoRA projections with an empty rank")
-                total_rank = sum(ranks)
+            # Independent projections need separate rank blocks. Concatenating
+            # A along rank and B block-diagonally preserves the original updates.
+            input_sizes = {factor_a.shape[-1] for factor_a, _ in eager_factors}
+            if len(input_sizes) != 1:
+                raise ValueError("Cannot fuse LoRA projections with different input sizes")
 
-                # Materialize adapter factors before allocating the block matrix.
-                # Safetensors-backed tensors are lazy/meta tensors in the default mode.
-                eager_factors = [
-                    (
-                        LazyTorchTensor.to_eager(factor._lora_A).to(dtype=torch.float32),
-                        LazyTorchTensor.to_eager(factor._lora_B).to(dtype=torch.float32),
-                    )
-                    for factor in factors
-                ]
-                device = eager_factors[0][0].device
-                eager_factors = [
-                    (a.to(device=device), b.to(device=device))
-                    for a, b in eager_factors
-                ]
+            ranks = [factor_a.shape[-2] for factor_a, _ in eager_factors]
+            if any(rank <= 0 for rank in ranks):
+                raise ValueError("Cannot fuse LoRA projections with an empty rank")
+            total_rank = sum(ranks)
+            device = first_a.device
+            eager_factors = [
+                (factor_a.to(device=device), factor_b.to(device=device))
+                for factor_a, factor_b in eager_factors
+            ]
 
-                lora_a = torch.cat([a for a, _ in eager_factors], dim=0)
+            lora_a = torch.cat([factor_a for factor_a, _ in eager_factors], dim=0)
 
-                b_rows: list[Tensor] = []
-                for row_index, (_, factor_b) in enumerate(eager_factors):
-                    row_blocks: list[Tensor] = []
-                    output_size = factor_b.shape[-2]
-                    for column_index, column_rank in enumerate(ranks):
-                        if row_index == column_index:
-                            block = factor_b * (total_rank / ranks[row_index])
-                        else:
-                            block = torch.zeros(
-                                (output_size, column_rank),
-                                dtype=torch.float32,
-                                device=device,
-                            )
-                        row_blocks.append(block)
-                    b_rows.append(torch.cat(row_blocks, dim=1))
+            b_rows: list[Tensor] = []
+            for row_index, (_, factor_b) in enumerate(eager_factors):
+                row_blocks: list[Tensor] = []
+                output_size = factor_b.shape[-2]
+                for column_index, column_rank in enumerate(ranks):
+                    if row_index == column_index:
+                        block = factor_b * (total_rank / ranks[row_index])
+                    else:
+                        block = torch.zeros(
+                            (output_size, column_rank),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                    row_blocks.append(block)
+                b_rows.append(torch.cat(row_blocks, dim=1))
 
-                lora_b = torch.cat(b_rows, dim=0)
-                return LoraTorchTensor(lora_a, lora_b)
-            else:
-                raise NotImplementedError
+            lora_b = torch.cat(b_rows, dim=0)
+            return LoraTorchTensor(lora_a, lora_b)
+
         elif func is torch.split:
             assert len(args) and len(args) >= 2
             tensor, split_size = args[0], args[1]
