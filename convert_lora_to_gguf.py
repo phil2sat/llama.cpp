@@ -175,11 +175,27 @@ class LoraTorchTensor:
             # TODO: support higher dimensional A shapes bigger than 1
             assert all(dim == 1 for dim in self._lora_A.shape[:-2])
             return LoraTorchTensor(self._lora_A, self._lora_B.permute(*dims))
+        if (
+            len(shape) >= 3
+            and dims[:-2] == tuple(i - len(shape) for i in range(len(shape) - 2))
+            and dims[-2:] == (-1, -2)
+        ):
+            # A batched transpose swaps the two matrix factors and broadcasts
+            # singleton factor batch dimensions to the output batch shape.
+            batch_shape = torch.broadcast_shapes(
+                self._lora_A.shape[:-2],
+                self._lora_B.shape[:-2],
+            )
+            lora_a = self._lora_B.expand(*batch_shape, *self._lora_B.shape[-2:])
+            lora_b = self._lora_A.expand(*batch_shape, *self._lora_A.shape[-2:])
+            return LoraTorchTensor(
+                lora_a.transpose(-1, -2).contiguous(),
+                lora_b.transpose(-1, -2).contiguous(),
+            )
         if len(shape) == 2 and dims[-1] == -2 and dims[-2] == -1:
             return LoraTorchTensor(self._lora_B.permute(*dims), self._lora_A.permute(*dims))
-        else:
-            # TODO: compose the above two
-            raise NotImplementedError
+        # TODO: support permutations that mix batch and matrix dimensions.
+        raise NotImplementedError
 
     def transpose(self, dim0: int, dim1: int) -> LoraTorchTensor:
         shape = self.shape
@@ -210,6 +226,9 @@ class LoraTorchTensor:
 
     def to(self, *args, **kwargs):
         return LoraTorchTensor(self._lora_A.to(*args, **kwargs), self._lora_B.to(*args, **kwargs))
+
+    def float(self) -> LoraTorchTensor:
+        return self.to(dtype=torch.float32)
 
     def __mul__(self, other) -> LoraTorchTensor:
         # Only output-side multiplication for now
@@ -418,6 +437,18 @@ if __name__ == '__main__':
 
                 self.dir_model_card = dir_lora_model
                 self.lora_alpha = float(lora_alpha)
+                self._lora_rda_qkv: dict[int, dict[str, LoraTorchTensor]] = {}
+
+            def prepare_tensors(self):
+                super().prepare_tensors()
+                if self._lora_rda_qkv:
+                    pending = {
+                        bid: sorted(parts)
+                        for bid, parts in self._lora_rda_qkv.items()
+                    }
+                    raise ValueError(
+                        f"Incomplete Raon-1 Nano RDA Q/K/V LoRA groups: {pending}"
+                    )
 
             def set_vocab(self):
                 pass
@@ -456,6 +487,87 @@ if __name__ == '__main__':
             def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
                 # Never add extra tensors (e.g. rope_freqs) for LoRA adapters
                 return ()
+
+            def _emit_lora_tensor(
+                self,
+                dest_name: str,
+                dest_data: Tensor,
+            ) -> Iterable[tuple[str, Tensor]]:
+                # mergekit-extract-lora may add standalone normalization tensors.
+                if "_norm" in dest_name:
+                    assert dest_data.dim() == 1
+                    yield (dest_name, dest_data)
+                    return
+
+                assert isinstance(dest_data, LoraTorchTensor)
+                lora_a, lora_b = dest_data.get_lora_A_B()
+
+                # The input embedding LoRA uses the transposed A layout expected
+                # by llm_build_inp_embd().
+                if "token_embd.weight" in dest_name:
+                    lora_a = lora_a.T
+
+                yield (dest_name + ".lora_a", lora_a)
+                yield (dest_name + ".lora_b", lora_b)
+
+            def _fuse_rda_qkv_lora(
+                self,
+                parts: dict[str, LoraTorchTensor],
+            ) -> LoraTorchTensor:
+                # The GGUF RDA tensor is packed as [Q | K | V | G]. The PEFT
+                # adapter has independent Q, K and V factors, while G is not
+                # targeted. Expand the rank into independent blocks and leave
+                # the G block zero.
+                names = ("q_proj.weight", "k_proj.weight", "v_proj.weight")
+                factors = [parts[name] for name in names]
+                if any(factor.dim() != 2 for factor in factors):
+                    raise ValueError("Raon-1 Nano RDA Q/K/V LoRA factors must be 2D")
+
+                input_sizes = {factor._lora_A.shape[-1] for factor in factors}
+                output_sizes = {factor._lora_B.shape[-2] for factor in factors}
+                if len(input_sizes) != 1 or len(output_sizes) != 1:
+                    raise ValueError(
+                        "Raon-1 Nano RDA Q/K/V LoRA factors have incompatible dimensions"
+                    )
+
+                ranks = [factor._lora_A.shape[-2] for factor in factors]
+                total_rank = sum(ranks)
+                input_size = next(iter(input_sizes))
+                output_size = next(iter(output_sizes))
+                device = factors[0]._lora_A.device
+
+                lora_a = torch.cat(
+                    [
+                        factor._lora_A.to(device=device, dtype=torch.float32)
+                        for factor in factors
+                    ],
+                    dim=0,
+                )
+                lora_b = torch.zeros(
+                    (4 * output_size, total_rank),
+                    dtype=torch.float32,
+                    device=device,
+                )
+
+                rank_offset = 0
+                for projection_index, (factor, rank) in enumerate(zip(factors, ranks)):
+                    row_start = projection_index * output_size
+                    row_end = row_start + output_size
+                    col_end = rank_offset + rank
+                    # llama.cpp applies alpha / fused_rank. Compensate for the
+                    # rank expansion so each original projection keeps alpha / rank.
+                    lora_b[row_start:row_end, rank_offset:col_end] = (
+                        factor._lora_B.to(device=device, dtype=torch.float32)
+                        * (total_rank / rank)
+                    )
+                    rank_offset = col_end
+
+                if lora_a.shape != (total_rank, input_size):
+                    raise AssertionError("Invalid fused RDA LoRA A shape")
+                if lora_b.shape != (4 * output_size, total_rank):
+                    raise AssertionError("Invalid fused RDA LoRA B shape")
+
+                return LoraTorchTensor(lora_a, lora_b)
 
             def get_tensors(self) -> Iterator[tuple[str, Tensor]]:
                 tensor_map: dict[str, PartialLoraTensor] = {}
@@ -502,6 +614,32 @@ if __name__ == '__main__':
                     yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, tensor.B)))
 
             def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+                # Raon-1 Nano stores RDA Q/K/V/G as one packed attention tensor.
+                # Handle the three targeted projections before the base-model
+                # converter buffers them as an incomplete 13-part RDA group.
+                rda_layers = getattr(self, "_rda_layers", set())
+                if (
+                    isinstance(data_torch, LoraTorchTensor)
+                    and bid is not None
+                    and bid + 1 in rda_layers
+                    and ".self_attn." in name
+                ):
+                    suffix = name.split(".self_attn.", 1)[1]
+                    if suffix in ("q_proj.weight", "k_proj.weight", "v_proj.weight"):
+                        parts = self._lora_rda_qkv.setdefault(bid, {})
+                        if suffix in parts:
+                            raise ValueError(f"Duplicate RDA LoRA projection: {name}")
+                        parts[suffix] = data_torch
+                        if len(parts) == 3:
+                            fused = self._fuse_rda_qkv_lora(parts)
+                            del self._lora_rda_qkv[bid]
+                            dest_name = self.format_tensor_name(
+                                gguf.MODEL_TENSOR.ATTN_QKV,
+                                bid,
+                            )
+                            yield from self._emit_lora_tensor(dest_name, fused)
+                        return
+
                 dest = list(super().modify_tensors(data_torch, name, bid))
                 # some archs may have the same tensor for lm_head and output (tie word embeddings)
                 # in this case, adapters targeting lm_head will fail when using llama-export-lora
@@ -510,23 +648,7 @@ if __name__ == '__main__':
                 if name == "lm_head.weight" and len(dest) == 0:
                     raise ValueError("lm_head is present in adapter, but is ignored in base model")
                 for dest_name, dest_data in dest:
-                    # mergekit-extract-lora add these layernorm to the adapter
-                    if "_norm" in dest_name:
-                        assert dest_data.dim() == 1
-                        yield (dest_name, dest_data)
-                        continue
-
-                    # otherwise, we must get the lora_A and lora_B tensors
-                    assert isinstance(dest_data, LoraTorchTensor)
-                    lora_a, lora_b = dest_data.get_lora_A_B()
-
-                    # note: mergekit-extract-lora flip and transpose A and B
-                    # here we only need to transpose token_embd.lora_a, see llm_build_inp_embd()
-                    if "token_embd.weight" in dest_name:
-                        lora_a = lora_a.T
-
-                    yield (dest_name + ".lora_a", lora_a)
-                    yield (dest_name + ".lora_b", lora_b)
+                    yield from self._emit_lora_tensor(dest_name, dest_data)
 
         alpha: float = lparams["lora_alpha"]
 
