@@ -534,33 +534,43 @@ if __name__ == '__main__':
                 total_rank = sum(ranks)
                 input_size = next(iter(input_sizes))
                 output_size = next(iter(output_sizes))
-                device = factors[0]._lora_A.device
 
-                lora_a = torch.cat(
-                    [
-                        factor._lora_A.to(device=device, dtype=torch.float32)
-                        for factor in factors
-                    ],
-                    dim=0,
-                )
-                lora_b = torch.zeros(
-                    (4 * output_size, total_rank),
-                    dtype=torch.float32,
-                    device=device,
-                )
-
-                rank_offset = 0
-                for projection_index, (factor, rank) in enumerate(zip(factors, ranks)):
-                    row_start = projection_index * output_size
-                    row_end = row_start + output_size
-                    col_end = rank_offset + rank
-                    # llama.cpp applies alpha / fused_rank. Compensate for the
-                    # rank expansion so each original projection keeps alpha / rank.
-                    lora_b[row_start:row_end, rank_offset:col_end] = (
-                        factor._lora_B.to(device=device, dtype=torch.float32)
-                        * (total_rank / rank)
+                # Materialize only the adapter factors. The default converter
+                # mode keeps safetensors lazy, so in-place writes into a newly
+                # allocated tensor would otherwise mix real and meta tensors.
+                eager_factors = [
+                    (
+                        LazyTorchTensor.to_eager(factor._lora_A).to(dtype=torch.float32),
+                        LazyTorchTensor.to_eager(factor._lora_B).to(dtype=torch.float32),
                     )
-                    rank_offset = col_end
+                    for factor in factors
+                ]
+                lora_a = torch.cat([a for a, _ in eager_factors], dim=0)
+
+                # Build a block-diagonal B matrix for the packed [Q | K | V | G]
+                # output. The G projection has no adapter and therefore remains zero.
+                b_rows: list[Tensor] = []
+                for row_index, (factor_a, factor_b) in enumerate(eager_factors):
+                    row_blocks: list[Tensor] = []
+                    for column_index, column_rank in enumerate(ranks):
+                        if row_index == column_index:
+                            block = factor_b * (total_rank / ranks[row_index])
+                        else:
+                            block = torch.zeros(
+                                (output_size, column_rank),
+                                dtype=torch.float32,
+                                device=factor_b.device,
+                            )
+                        row_blocks.append(block)
+                    b_rows.append(torch.cat(row_blocks, dim=1))
+
+                # Add the untouched G output rows.
+                g_rows = torch.zeros(
+                    (output_size, total_rank),
+                    dtype=torch.float32,
+                    device=lora_a.device,
+                )
+                lora_b = torch.cat([*b_rows, g_rows], dim=0)
 
                 if lora_a.shape != (total_rank, input_size):
                     raise AssertionError("Invalid fused RDA LoRA A shape")
