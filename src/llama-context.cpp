@@ -1807,6 +1807,11 @@ bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_
     return true;
 }
 
+void llama_context::set_adapter_cvec_mode(int32_t mode, int32_t single_layer) {
+    cvec->set_mode(mode, single_layer);
+    sched_need_reserve = true;
+}
+
 bool llama_context::set_adapter_cvec(
             const float * data,
                  size_t   len,
@@ -4920,6 +4925,10 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+void llama_set_adapter_cvec_mode(llama_context * ctx, int32_t mode, int32_t single_layer) {
+    ctx->set_adapter_cvec_mode(mode, single_layer);
 }
 
 //

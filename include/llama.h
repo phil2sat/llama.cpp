@@ -760,6 +760,14 @@ extern "C" {
             size_t n_adapters,
             float * scales);
 
+    // Select control-vector application mode before calling llama_set_adapter_cvec().
+    // mode: 0 = additive (default), 1 = projection ablation.
+    // single_layer: -1 = use per-layer directions; positive values reuse one layer's direction.
+    LLAMA_API void llama_set_adapter_cvec_mode(
+            struct llama_context * ctx,
+                         int32_t   mode,
+                         int32_t   single_layer);
+
     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
     // the currently loaded vector.
     // n_embd should be the size of a single layer's control, and data should point

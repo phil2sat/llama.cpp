@@ -6,6 +6,7 @@
 
 #include <map>
 #include <cassert>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <sstream>
@@ -21,13 +22,36 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
     return tensors[il];
 }
 
-ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
+void llama_adapter_cvec::set_mode(int mode_, int single_layer_) {
+    GGML_ASSERT(mode_ == 0 || mode_ == 1);
+    GGML_ASSERT(single_layer_ == -1 || single_layer_ > 0);
+    mode = mode_;
+    single_layer = single_layer_;
+}
+
+ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int il) const {
     ggml_tensor * layer_dir = tensor_for(il);
-    if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+    if (layer_dir == nullptr) {
+        return cur;
     }
 
-    return cur;
+    if (mode == 0) {
+        return ggml_add(ctx, cur, layer_dir);
+    }
+
+    // Projection ablation: h <- h - s * (h . v) * v, with v unit-normalized at load time.
+    const int src = single_layer >= 0 ? single_layer : il;
+    if (src <= 0 || (size_t) src >= tensors.size() || (size_t) src >= scales.size() ||
+        tensors[src] == nullptr || scales[src] == 0.0f) {
+        return cur;
+    }
+
+    ggml_tensor * direction = tensors[src];
+    ggml_tensor * dot = ggml_mul_mat(ctx, direction, cur);
+    dot = ggml_scale(ctx, dot, scales[src]);
+    // Broadcast the one-dimensional direction across hyper-connection streams and tokens.
+    ggml_tensor * projection = ggml_mul(ctx, ggml_repeat(ctx, direction, cur), dot);
+    return ggml_sub(ctx, cur, projection);
 }
 
 bool llama_adapter_cvec::init(const llama_model & model) {
@@ -122,16 +146,38 @@ bool llama_adapter_cvec::apply(
 
     layer_start = il_start;
     layer_end   = il_end;
+    scales.assign(hparams.n_layer(), 0.0f);
+    std::vector<float> unit(n_embd);
 
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
+        const size_t off = n_embd * (il - 1); // buffer has no data for layer 0
+        if (off + n_embd > len) {
+            continue;
+        }
 
-        const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
-        if (off + n_embd <= len) {
+        if (mode == 1) {
+            // Preserve the vector magnitude as projection strength and store a unit direction.
+            double norm_sq = 0.0;
+            for (int32_t j = 0; j < n_embd; j++) {
+                const double value = data[off + j];
+                norm_sq += value * value;
+            }
+            const double norm = std::sqrt(norm_sq);
+            scales[il] = static_cast<float>(norm);
+            for (int32_t j = 0; j < n_embd; j++) {
+                unit[j] = norm > 0.0 ? static_cast<float>(data[off + j] / norm) : 0.0f;
+            }
+            ggml_backend_tensor_set(tensors[il], unit.data(), 0, n_embd * ggml_element_size(tensors[il]));
+        } else {
             ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
         }
     }
 
+    if (mode == 1) {
+        LLAMA_LOG_INFO("%s: control vector mode = project, direction = %s, layers %d..%d\n",
+                       __func__, single_layer >= 0 ? "single-layer" : "per-layer", layer_start, layer_end);
+    }
     return true;
 }
 

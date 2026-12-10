@@ -3016,6 +3016,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--cvec-mode"}, "{add,project}",
+        "control-vector application mode: add (default) or project the direction out",
+        [](common_params & params, const std::string & value) {
+            if (value == "add") {
+                params.cvec_mode = 0;
+            } else if (value == "project") {
+                params.cvec_mode = 1;
+            } else {
+                throw std::invalid_argument("invalid --cvec-mode: " + value);
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--cvec-dir"}, "{per-layer,single:<L>}",
+        "use each layer's direction or reuse direction L throughout the selected range",
+        [](common_params & params, const std::string & value) {
+            if (value == "per-layer") {
+                params.cvec_single_layer = -1;
+            } else if (value.rfind("single:", 0) == 0) {
+                params.cvec_single_layer = std::stoi(value.substr(7));
+                if (params.cvec_single_layer <= 0) {
+                    throw std::invalid_argument("--cvec-dir single:<L> requires L > 0");
+                }
+            } else {
+                throw std::invalid_argument("invalid --cvec-dir: " + value);
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

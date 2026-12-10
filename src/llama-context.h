@@ -144,6 +144,8 @@ struct llama_context {
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
+    void set_adapter_cvec_mode(int32_t mode, int32_t single_layer);
+
     bool set_adapter_cvec(
             const float * data,
                  size_t   len,

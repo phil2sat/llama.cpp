@@ -1471,6 +1471,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             return res;
         }
 
+        llama_set_adapter_cvec_mode(lctx, params.cvec_mode, params.cvec_single_layer);
+
         int err = llama_set_adapter_cvec(
                 lctx,
                 cvec.data.data(),
